@@ -1169,9 +1169,9 @@ impl<W: LayoutElement> Monitor<W> {
                                 let geo = insert_hint_ws_geo.unwrap();
                                 let geo = geo.downscale(zoom);
 
-                                area.loc.x = area.loc.x.max(-geo.loc.x - area.size.w / 2.);
-                                area.loc.x =
-                                    area.loc.x.min(geo.loc.x + geo.size.w - area.size.w / 2.);
+                                area.loc.y = area.loc.y.max(-geo.loc.y - area.size.h / 2.);
+                                area.loc.y =
+                                    area.loc.y.min(geo.loc.y + geo.size.h - area.size.h / 2.);
                             }
 
                             // Round to physical pixels.

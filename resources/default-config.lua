@@ -7,8 +7,9 @@ local binds = {
     ["Mod+Shift+Slash"] = "show_hotkey_overlay",
 
     -- Applications & lockscreen
-    ["Mod+T"]       = { spawn = { "kitty" }, hotkey_overlay_title = "Open a Terminal: kitty" },
-    ["Mod+D"]       = { spawn = { "fuzzel" }, hotkey_overlay_title = "Run an Application: fuzzel" },
+    ["Mod+Return"]       = { spawn = { "kitty" }, hotkey_overlay_title = "Open a Terminal: kitty" },
+    ["Mod+Space"]       = { spawn = { "fuzzel" }, hotkey_overlay_title = "Run an Application: fuzzel" },
+    ["Mod+E"]       = { spawn_sh = "xdg-open ~", hotkey_overlay_title = "Open File Manager" },
     ["Super+Alt+L"] = { spawn = { "swaylock" }, hotkey_overlay_title = "Lock the Screen: swaylock" },
     ["Super+Alt+S"] = { spawn_sh = "pkill orca || exec orca", allow_when_locked = true, hotkey_overlay_title = false },
 
@@ -32,8 +33,8 @@ local binds = {
     -- Touchpad toggle
     ["XF86TouchpadToggle"] = { action = "toggle_touchpad", key_repeat = false },
 
-    -- Overview on Mod release
-    ["Mod"] = { release = "toggle_overview" },
+    -- Overview
+    ["Mod+O"] = { action = "toggle_overview", key_repeat = false },
 
     -- Close windows
     ["Mod+Q"]  = { action = "close_window", key_repeat = false },

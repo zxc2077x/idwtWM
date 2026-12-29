@@ -802,18 +802,44 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return InsertPosition::NewColumn(0);
         }
 
-        let y = pos.y + self.view_pos() + self.options.layout.gaps / 2.;
-        if y < 0. {
-            return InsertPosition::NewColumn(0);
+        let content_y = pos.y + self.view_pos();
+        let row_ys = self.column_xs(self.data.iter().copied());
+
+        for (row_idx, (col, row_y)) in zip(&self.columns, row_ys).enumerate() {
+            let row_h = self.data[row_idx].height;
+            let edge = (row_h * 0.25).clamp(80., 220.).min(row_h / 3.);
+
+            if content_y < row_y + edge {
+                return InsertPosition::NewColumn(row_idx);
+            }
+
+            if content_y <= row_y + row_h - edge {
+                let tile_idx = if col.display_mode == ColumnDisplay::Tabbed {
+                    let mid_x = self.working_area.loc.x + self.working_area.size.w / 2.;
+                    if pos.x < mid_x {
+                        col.active_tile_idx
+                    } else {
+                        col.active_tile_idx + 1
+                    }
+                } else {
+                    col.tile_offsets()
+                        .take(col.tiles.len())
+                        .enumerate()
+                        .find_map(|(idx, tile_off)| {
+                            let center_x = tile_off.x + col.data[idx].size.w / 2.;
+                            (pos.x < center_x).then_some(idx)
+                        })
+                        .unwrap_or(col.tiles.len())
+                };
+                return InsertPosition::InColumn(row_idx, tile_idx);
+            }
+
+            if content_y <= row_y + row_h {
+                return InsertPosition::NewColumn(row_idx + 1);
+            }
         }
 
-        let (closest_row_idx, _) = self
-            .column_xs(self.data.iter().copied())
-            .enumerate()
-            .min_by_key(|(_, row_y)| NotNan::new((row_y - y).abs()).unwrap())
-            .unwrap();
-
-        InsertPosition::NewColumn(closest_row_idx)
+        InsertPosition::NewColumn(self.columns.len())
     }
 
     pub fn add_tile(
@@ -2411,38 +2437,36 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         &self,
         position: InsertPosition,
     ) -> Option<Rectangle<f64, Logical>> {
+        let gaps = self.options.layout.gaps;
         let mut hint_area = match position {
-            InsertPosition::NewColumn(column_index) => {
-                if column_index == 0 || column_index == self.columns.len() {
-                    let size = Size::from((
-                        300.,
-                        self.working_area.size.h - self.options.layout.gaps * 2.,
-                    ));
-                    let mut loc = Point::from((
-                        self.column_x(column_index),
-                        self.working_area.loc.y + self.options.layout.gaps,
-                    ));
-                    if column_index == 0 && !self.columns.is_empty() {
-                        loc.x -= size.w + self.options.layout.gaps;
-                    }
-                    Rectangle::new(loc, size)
-                } else if column_index > self.columns.len() {
-                    error!("insert hint column index is out of range");
+            InsertPosition::NewColumn(row_index) => {
+                if row_index > self.columns.len() {
+                    error!("insert hint row index is out of range");
                     return None;
-                } else {
-                    let size = Size::from((
-                        300.,
-                        self.working_area.size.h - self.options.layout.gaps * 2.,
-                    ));
-                    let loc = Point::from((
-                        self.column_x(column_index) - size.w / 2. - self.options.layout.gaps / 2.,
-                        self.working_area.loc.y + self.options.layout.gaps,
-                    ));
-                    Rectangle::new(loc, size)
                 }
+
+                let width = (self.working_area.size.w - gaps * 2.).max(1.);
+                let x = self.working_area.loc.x + gaps;
+                let height = 150.;
+
+                let y = if self.columns.is_empty() {
+                    self.working_area.loc.y + gaps
+                } else if row_index == 0 {
+                    self.column_x(0)
+                } else if row_index == self.columns.len() {
+                    let last = self.columns.len() - 1;
+                    self.column_x(last) + self.data[last].height - height
+                } else {
+                    let prev_bottom =
+                        self.column_x(row_index - 1) + self.data[row_index - 1].height;
+                    let next_top = self.column_x(row_index);
+                    (prev_bottom + next_top) / 2. - height / 2.
+                };
+
+                Rectangle::new(Point::from((x, y)), Size::from((width, height)))
             }
             InsertPosition::InColumn(column_index, tile_index) => {
-                if column_index > self.columns.len() {
+                if column_index >= self.columns.len() {
                     error!("insert hint column index is out of range");
                     return None;
                 }
@@ -2453,62 +2477,43 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     return None;
                 }
 
-                let is_tabbed = col.display_mode == ColumnDisplay::Tabbed;
+                let row_y = self.column_x(column_index);
+                let row_h = self.data[column_index].height;
 
-                let (height, y) = if is_tabbed {
-                    // In tabbed mode, there's only one tile visible, and we want to draw the hint
-                    // at its top or bottom.
-                    let top = col.tile_offset(col.active_tile_idx).y;
-                    let bottom = top + col.data[col.active_tile_idx].size.h;
-
+                let (width, x) = if col.display_mode == ColumnDisplay::Tabbed {
+                    let active_off = col.tile_offset(col.active_tile_idx);
+                    let active_w = col.data[col.active_tile_idx].size.w;
+                    let hint_w = (active_w * 0.25).clamp(120., 260.);
                     if tile_index <= col.active_tile_idx {
-                        (150., top)
+                        (hint_w, active_off.x)
                     } else {
-                        (150., bottom - 150.)
+                        (hint_w, active_off.x + active_w - hint_w)
                     }
+                } else if tile_index == 0 {
+                    let left = col.tile_offset(0).x;
+                    let hint_w = (col.data[0].size.w * 0.22).clamp(140., 260.).min(col.data[0].size.w / 2.);
+                    (hint_w, left)
+                } else if tile_index == col.tiles.len() {
+                    let last = col.tiles.len() - 1;
+                    let tile_w = col.data[last].size.w;
+                    let right = col.tile_offset(last).x + tile_w;
+                    let hint_w = (tile_w * 0.22).clamp(140., 260.).min(tile_w / 2.);
+                    (hint_w, right - hint_w)
                 } else {
-                    let top = col.tile_offset(tile_index).y;
-
-                    if tile_index == 0 {
-                        (150., top)
-                    } else if tile_index == col.tiles.len() {
-                        (150., top - self.options.layout.gaps - 150.)
-                    } else {
-                        (300., top - self.options.layout.gaps / 2. - 150.)
-                    }
+                    let left_tile = tile_index - 1;
+                    let prev_right = col.tile_offset(left_tile).x + col.data[left_tile].size.w;
+                    let next_left = col.tile_offset(tile_index).x;
+                    let mid_x = (prev_right + next_left) / 2.;
+                    (220., mid_x - 110.)
                 };
 
-                // Adjust for place-within-column tab indicator.
-                let origin_x = col.tiles_origin().x;
-                let extra_w = if is_tabbed && col.sizing_mode().is_normal() {
-                    col.tab_indicator.extra_size(col.tiles.len(), col.scale).w
-                } else {
-                    0.
-                };
-
-                let size = Size::from((self.data[column_index].width - extra_w, height));
-                let loc = Point::from((self.column_x(column_index) + origin_x, y));
-                Rectangle::new(loc, size)
+                Rectangle::new(Point::from((x, row_y)), Size::from((width, row_h)))
             }
             InsertPosition::Floating => return None,
         };
 
-        // First window on an empty workspace will cancel out any view offset. Replicate this
-        // effect here.
-        if self.columns.is_empty() {
-            let view_offset = if self.is_centering_focused_column() {
-                self.compute_new_view_offset_centered(
-                    Some(0.),
-                    0.,
-                    hint_area.size.w,
-                    SizingMode::Normal,
-                )
-            } else {
-                self.compute_new_view_offset_fit(Some(0.), 0., hint_area.size.w, SizingMode::Normal)
-            };
-            hint_area.loc.x -= view_offset;
-        } else {
-            hint_area.loc.x -= self.view_pos();
+        if !self.columns.is_empty() {
+            hint_area.loc.y -= self.view_pos();
         }
 
         Some(hint_area)
@@ -3193,7 +3198,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         } else {
             let gaps = self.options.layout.gaps;
             let view_h = self.view_size.h;
-            let mut top = -self.working_area.size.h;
+            let first_h = self.data[0].height;
+            let mut top = if self.working_area.size.h <= first_h {
+                -self.working_area.loc.y
+            } else {
+                -(self.working_area.size.h - first_h) / 2. - self.working_area.loc.y
+            };
 
             let last_idx = self.columns.len() - 1;
             let last_y = self
@@ -3202,7 +3212,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 .take(last_idx)
                 .fold(0., |y, data| y + f64::max(data.height + gaps, view_h));
             let last_h = self.data[last_idx].height;
-            let mut bottom = last_y + last_h - self.working_area.loc.y;
+            let last_fit = if self.working_area.size.h <= last_h {
+                -self.working_area.loc.y
+            } else {
+                -(self.working_area.size.h - last_h) / 2. - self.working_area.loc.y
+            };
+            let mut bottom = last_y + last_fit;
 
             let active_y = self
                 .data

@@ -458,13 +458,43 @@ impl<W: LayoutElement> Monitor<W> {
         self.activate_workspace_with_anim_config(idx, None);
     }
 
+    fn migrate_pinned_tiles(&mut self, from_idx: usize, mut to_idx: usize) -> usize {
+        if from_idx == to_idx
+            || from_idx >= self.workspaces.len()
+            || to_idx >= self.workspaces.len()
+        {
+            return to_idx;
+        }
+
+        let pinned = self.workspaces[from_idx].take_pinned_tiles();
+        if pinned.is_empty() {
+            return to_idx;
+        }
+
+        self.workspaces[to_idx].add_pinned_tiles(pinned);
+
+        if self.workspaces[to_idx].name().is_none() {
+            self.workspaces[to_idx].original_outputs = vec![OutputId::new(&self.output)];
+        }
+
+        if to_idx == self.workspaces.len() - 1 {
+            self.add_workspace_bottom();
+        }
+        if self.options.layout.empty_workspace_above_first && to_idx == 0 {
+            self.add_workspace_top();
+            to_idx += 1;
+        }
+
+        to_idx
+    }
+
     pub fn activate_workspace_with_anim_config(
         &mut self,
-        idx: usize,
+        mut idx: usize,
         config: Option<niri_config::Animation>,
     ) {
         // FIXME: also compute and use current velocity.
-        let current_idx = self.workspace_render_idx();
+        let mut current_idx = self.workspace_render_idx();
 
         if self.active_workspace_idx != idx {
             self.previous_workspace_id = Some(self.workspaces[self.active_workspace_idx].id());
@@ -472,6 +502,14 @@ impl<W: LayoutElement> Monitor<W> {
 
         let prev_active_idx = self.active_workspace_idx;
         self.active_workspace_idx = idx;
+        if prev_active_idx != idx {
+            let new_idx = self.migrate_pinned_tiles(prev_active_idx, idx);
+            if new_idx != idx {
+                current_idx += (new_idx - idx) as f64;
+                idx = new_idx;
+                self.active_workspace_idx = idx;
+            }
+        }
 
         let config = config.unwrap_or(self.options.animations.workspace_switch.0);
 
@@ -2123,16 +2161,28 @@ impl<W: LayoutElement> Monitor<W> {
         let new_idx = new_idx.round() as usize;
 
         velocity *= rubber_band.clamp_derivative(min, max, gesture.start_idx + current_pos);
+        let mut from_idx = gesture.current_idx;
 
-        if self.active_workspace_idx != new_idx {
-            self.previous_workspace_id = Some(self.workspaces[self.active_workspace_idx].id());
+        let prev_active_idx = self.active_workspace_idx;
+        if prev_active_idx != new_idx {
+            self.previous_workspace_id = Some(self.workspaces[prev_active_idx].id());
         }
 
         self.active_workspace_idx = new_idx;
+        let mut final_idx = new_idx;
+        if prev_active_idx != new_idx {
+            let migrated = self.migrate_pinned_tiles(prev_active_idx, new_idx);
+            if migrated != new_idx {
+                from_idx += (migrated - new_idx) as f64;
+                final_idx = migrated;
+                self.active_workspace_idx = final_idx;
+            }
+        }
+
         self.workspace_switch = Some(WorkspaceSwitch::Animation(Animation::new(
             self.clock.clone(),
-            gesture.current_idx,
-            new_idx as f64,
+            from_idx,
+            final_idx as f64,
             velocity,
             self.options.animations.workspace_switch.0,
         )));

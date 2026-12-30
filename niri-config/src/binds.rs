@@ -482,6 +482,8 @@ pub enum Action {
     MoveWorkspaceToMonitorNext,
     ToggleWindowFloating,
     ToggleWindowFloatingById(u64),
+    ToggleWindowPinned,
+    ToggleWindowPinnedById(u64),
     MoveWindowToFloating,
     MoveWindowToFloatingById(u64),
     MoveWindowToTiling,
@@ -872,6 +874,10 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ToggleWindowFloating { id: Some(id) } => {
                 Self::ToggleWindowFloatingById(id)
             }
+            niri_ipc::Action::ToggleWindowPinned { id: None } => Self::ToggleWindowPinned,
+            niri_ipc::Action::ToggleWindowPinned { id: Some(id) } => {
+                Self::ToggleWindowPinnedById(id)
+            }
             niri_ipc::Action::MoveWindowToFloating { id: None } => Self::MoveWindowToFloating,
             niri_ipc::Action::MoveWindowToFloating { id: Some(id) } => {
                 Self::MoveWindowToFloatingById(id)
@@ -1251,6 +1257,7 @@ fn parse_unit_action(name: &str) -> Option<Action> {
         "move_workspace_to_monitor_previous" => Some(Action::MoveWorkspaceToMonitorPrevious),
         "move_workspace_to_monitor_next" => Some(Action::MoveWorkspaceToMonitorNext),
         "toggle_window_floating" => Some(Action::ToggleWindowFloating),
+        "toggle_window_pinned" => Some(Action::ToggleWindowPinned),
         "move_window_to_floating" => Some(Action::MoveWindowToFloating),
         "move_window_to_tiling" => Some(Action::MoveWindowToTiling),
         "focus_floating" => Some(Action::FocusFloating),

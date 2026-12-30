@@ -240,6 +240,10 @@ pub trait LayoutElement {
     fn set_activated(&mut self, active: bool);
     fn set_active_in_column(&mut self, active: bool);
     fn set_floating(&mut self, floating: bool);
+    fn is_pinned(&self) -> bool {
+        false
+    }
+    fn set_pinned(&mut self, _pinned: bool) {}
     fn set_bounds(&self, bounds: Size<i32, Logical>);
     fn is_ignoring_opacity_window_rule(&self) -> bool;
 
@@ -3359,6 +3363,34 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         workspace.set_window_floating(window, floating);
+    }
+
+    pub fn toggle_window_pinned(&mut self, window: Option<&W::Id>) {
+        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+            if window.is_none() || window == Some(move_.tile.window().id()) {
+                if !move_.is_floating {
+                    self.toggle_window_floating(window);
+                    if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+                        move_.tile.window_mut().set_pinned(true);
+                    }
+                } else {
+                    let pinned = !move_.tile.window().is_pinned();
+                    move_.tile.window_mut().set_pinned(pinned);
+                }
+                return;
+            }
+        }
+
+        let workspace = if let Some(window) = window {
+            self.workspaces_mut().find(|ws| ws.has_window(window))
+        } else {
+            self.active_workspace_mut()
+        };
+
+        let Some(workspace) = workspace else {
+            return;
+        };
+        workspace.toggle_window_pinned(window);
     }
 
     pub fn focus_floating(&mut self) {

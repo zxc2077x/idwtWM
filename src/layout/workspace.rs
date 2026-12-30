@@ -1446,7 +1446,8 @@ impl<W: LayoutElement> Workspace<W> {
             .unwrap();
 
         if self.floating.has_window(&id) {
-            let removed = self.floating.remove_tile(&id);
+            let mut removed = self.floating.remove_tile(&id);
+            removed.tile.window_mut().set_pinned(false);
             // FIXME: compute closest pos?
             self.scrolling.add_tile(
                 None,
@@ -1502,6 +1503,45 @@ impl<W: LayoutElement> Workspace<W> {
         }
 
         self.toggle_window_floating(id);
+    }
+
+    pub fn toggle_window_pinned(&mut self, id: Option<&W::Id>) {
+        let active_id = self.active_window().map(|win| win.id().clone());
+        let Some(id) = id.cloned().or(active_id) else {
+            return;
+        };
+
+        if self.floating.has_window(&id) {
+            let pinned = !self.floating.is_window_pinned(&id);
+            self.floating.set_window_pinned(&id, pinned);
+        } else if self.has_window(&id) {
+            self.toggle_window_floating(Some(&id));
+            if self.floating.has_window(&id) {
+                self.floating.set_window_pinned(&id, true);
+            }
+        }
+    }
+
+    pub(super) fn take_pinned_tiles(&mut self) -> Vec<Tile<W>> {
+        let tiles = self.floating.take_pinned_tiles();
+        if !tiles.is_empty() {
+            self.update_focus_floating_tiling_after_removing(true);
+        }
+        tiles
+    }
+
+    pub(super) fn add_pinned_tiles(&mut self, tiles: Vec<Tile<W>>) {
+        if tiles.is_empty() {
+            return;
+        }
+        let had_windows = self.has_windows();
+        for tile in tiles.into_iter().rev() {
+            self.enter_output_for_window(tile.window());
+            self.floating.add_tile(tile, false);
+        }
+        if !had_windows || self.scrolling.is_empty() {
+            self.floating_is_active = FloatingActive::Yes;
+        }
     }
 
     pub fn focus_floating(&mut self) {

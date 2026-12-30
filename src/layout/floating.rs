@@ -522,6 +522,32 @@ impl<W: LayoutElement> FloatingSpace<W> {
         }
     }
 
+    pub fn is_window_pinned(&self, id: &W::Id) -> bool {
+        self.idx_of(id)
+            .is_some_and(|idx| self.tiles[idx].window().is_pinned())
+    }
+
+    pub fn set_window_pinned(&mut self, id: &W::Id, pinned: bool) -> bool {
+        let Some(idx) = self.idx_of(id) else {
+            return false;
+        };
+        self.tiles[idx].window_mut().set_pinned(pinned);
+        true
+    }
+
+    pub fn take_pinned_tiles(&mut self) -> Vec<Tile<W>> {
+        let pinned_ids: Vec<W::Id> = self
+            .tiles
+            .iter()
+            .filter(|tile| tile.window().is_pinned())
+            .map(|tile| tile.window().id().clone())
+            .collect();
+        pinned_ids
+            .into_iter()
+            .map(|id| self.remove_tile(&id).tile)
+            .collect()
+    }
+
     pub fn remove_tile(&mut self, id: &W::Id) -> RemovedTile<W> {
         let idx = self.idx_of(id).unwrap();
         self.remove_tile_by_idx(idx)

@@ -152,6 +152,7 @@ local binds = {
 
     -- Floating & tabbed display
     ["Mod+V"]       = "toggle_window_floating",
+    ["Mod+Alt+P"] = "toggle_window_pinned",
     ["Mod+Shift+V"] = "switch_focus_between_floating_and_tiling",
     ["Mod+W"]       = "toggle_column_tabbed_display",
 
@@ -246,6 +247,7 @@ return {
         {
             match = { app_id = [[firefox$]], title = [[^Picture-in-Picture$]] },
             open_floating = true,
+            open_pinned = true,
         },
     },
 

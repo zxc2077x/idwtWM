@@ -765,8 +765,8 @@ impl<W: LayoutElement> FloatingSpace<W> {
         let current_window = win.expected_size().unwrap_or_else(|| win.size()).w;
         let current_tile = tile.tile_expected_or_current_size().w;
 
-        const MAX_PX: f64 = 100000.;
-        const MAX_F: f64 = 10000.;
+        let max_px = f64::max(1., tile.window_width_for_tile_width(available_size).floor());
+        const MAX_F: f64 = 1.;
 
         let win_width = match change {
             SizeChange::SetFixed(win_width) => f64::from(win_width),
@@ -783,7 +783,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 tile.window_width_for_tile_width(tile_width)
             }
         };
-        let win_width = win_width.round().clamp(1., MAX_PX) as i32;
+        let win_width = win_width.round().clamp(1., max_px) as i32;
 
         let win = tile.window_mut();
         let min_size = win.min_size();
@@ -812,8 +812,8 @@ impl<W: LayoutElement> FloatingSpace<W> {
         let current_window = win.expected_size().unwrap_or_else(|| win.size()).h;
         let current_tile = tile.tile_expected_or_current_size().h;
 
-        const MAX_PX: f64 = 100000.;
-        const MAX_F: f64 = 10000.;
+        let max_px = f64::max(1., tile.window_height_for_tile_height(available_size).floor());
+        const MAX_F: f64 = 1.;
 
         let win_height = match change {
             SizeChange::SetFixed(win_height) => f64::from(win_height),
@@ -830,7 +830,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 tile.window_height_for_tile_height(tile_height)
             }
         };
-        let win_height = win_height.round().clamp(1., MAX_PX) as i32;
+        let win_height = win_height.round().clamp(1., max_px) as i32;
 
         let win = tile.window_mut();
         let min_size = win.min_size();

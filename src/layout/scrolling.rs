@@ -4383,7 +4383,9 @@ impl<W: LayoutElement> Column<W> {
         let working_size = self.working_area.size;
         let extra_size = self.extra_size();
 
-        let width = self.resolve_column_width(width);
+        let max_tile_width =
+            f64::max(1., working_size.w - self.options.layout.gaps * 2. - extra_size.w);
+        let width = f64::min(self.resolve_column_width(width), max_tile_width);
         let width = f64::max(f64::min(width, max_width), min_width);
         let max_tile_height =
             f64::max(1., working_size.h - self.options.layout.gaps * 2. - extra_size.h);
@@ -4607,9 +4609,9 @@ impl<W: LayoutElement> Column<W> {
 
         let current_px = self.resolve_column_width(current);
 
-        // FIXME: fix overflows then remove limits.
-        const MAX_PX: f64 = 100000.;
-        const MAX_F: f64 = 10000.;
+        // Clamp maximum column width to 100% of the working area.
+        let max_px = f64::max(1., self.resolve_column_width(ColumnWidth::Proportion(1.)));
+        const MAX_F: f64 = 1.;
 
         let width = match (current, change) {
             (_, SizeChange::SetFixed(fixed)) => {
@@ -4620,14 +4622,14 @@ impl<W: LayoutElement> Column<W> {
                 let tile = &self.tiles[tile_idx];
                 ColumnWidth::Fixed(
                     tile.tile_width_for_window_width(f64::from(fixed))
-                        .clamp(1., MAX_PX),
+                        .clamp(1., max_px),
                 )
             }
             (_, SizeChange::SetProportion(proportion)) => {
                 ColumnWidth::Proportion((proportion / 100.).clamp(0., MAX_F))
             }
             (_, SizeChange::AdjustFixed(delta)) => {
-                let width = (current_px + f64::from(delta)).clamp(1., MAX_PX);
+                let width = (current_px + f64::from(delta)).clamp(1., max_px);
                 ColumnWidth::Fixed(width)
             }
             (ColumnWidth::Proportion(current), SizeChange::AdjustProportion(delta)) => {

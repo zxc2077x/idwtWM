@@ -452,6 +452,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let view_pos = Point::from((0., view_pos_y));
         let view_size = self.view_size;
         let active_idx = self.active_column_idx;
+        let dim_scale = ((self.overview_zoom - 0.85) / 0.15).clamp(0., 1.) as f32;
         let (min_y, max_y) = self.visible_y_bounds();
         for (col_idx, (col, col_y)) in self.columns_mut().enumerate() {
             // Skip columns belonging to a different render layer.
@@ -472,6 +473,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             let col_off = Point::from((0., col_y));
             let col_pos = view_pos - col_off - col_render_off;
             let view_rect = Rectangle::new(col_pos, view_size);
+            col.set_inactive_dim_scale(dim_scale);
             col.update_render_elements(is_active, view_rect);
         }
     }
@@ -3964,6 +3966,12 @@ impl<W: LayoutElement> Column<W> {
                 .tiles
                 .iter()
                 .any(|tile| tile.is_moving_between_workspaces())
+    }
+
+    pub(super) fn set_inactive_dim_scale(&mut self, scale: f32) {
+        for tile in &mut self.tiles {
+            tile.set_inactive_dim_scale(scale);
+        }
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {

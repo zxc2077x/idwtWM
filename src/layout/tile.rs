@@ -113,6 +113,15 @@ pub struct Tile<W: LayoutElement> {
     /// Scale of the output the tile is on (and rounds its sizes to).
     scale: f64,
 
+    /// Whether this tile is active for inactive dimming.
+    is_active: bool,
+
+    /// Dimming multiplier used to fade dimming out in overview.
+    inactive_dim_scale: f32,
+
+    /// Solid black overlay buffer for inactive window dimming.
+    inactive_dim_overlay: SolidColorBuffer,
+
     /// Clock for driving animations.
     pub(super) clock: Clock,
 
@@ -215,6 +224,9 @@ impl<W: LayoutElement> Tile<W> {
             rounded_corner_damage: Default::default(),
             view_size,
             scale,
+            is_active: true,
+            inactive_dim_scale: 1.,
+            inactive_dim_overlay: SolidColorBuffer::new((0., 0.), [0., 0., 0., 1.]),
             clock,
             options,
         }
@@ -474,7 +486,12 @@ impl<W: LayoutElement> Tile<W> {
                 .is_some_and(|anim| anim.is_between_workspaces)
     }
 
+    pub fn set_inactive_dim_scale(&mut self, scale: f32) {
+        self.inactive_dim_scale = scale.clamp(0., 1.);
+    }
+
     pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {
+        self.is_active = is_active;
         let rules = self.window.rules();
         let animated_tile_size = self.animated_tile_size();
         let expanded_progress = self.expanded_progress();
@@ -555,6 +572,7 @@ impl<W: LayoutElement> Tile<W> {
         );
 
         self.fullscreen_backdrop.resize(animated_tile_size);
+        self.inactive_dim_overlay.resize(self.animated_window_size());
     }
 
     pub fn scale(&self) -> f64 {
@@ -1128,6 +1146,45 @@ impl<W: LayoutElement> Tile<W> {
             &mut |elem| push(elem.into()),
         );
 
+        let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
+        let dim_alpha = if self.is_active {
+            0.
+        } else {
+            self.options.layout.inactive_dim.clamp(0., 1.) as f32
+                * self.inactive_dim_scale
+                * (1. - fullscreen_progress as f32)
+                * win_alpha
+        };
+        if dim_alpha > 0. && animated_window_size.w > 0. && animated_window_size.h > 0. {
+            let dim_radius =
+                radius.fit_to(animated_window_size.w as f32, animated_window_size.h as f32);
+            if dim_radius != CornerRadius::default() && has_border_shader {
+                let elem = BorderRenderElement::new(
+                    animated_window_size,
+                    Rectangle::from_size(animated_window_size),
+                    GradientInterpolation::default(),
+                    Color::from_array_unpremul([0., 0., 0., 1.]),
+                    Color::from_array_unpremul([0., 0., 0., 1.]),
+                    0.,
+                    Rectangle::from_size(animated_window_size),
+                    0.,
+                    dim_radius,
+                    scale.x as f32,
+                    dim_alpha,
+                )
+                .with_location(window_render_loc);
+                push(elem.into());
+            } else {
+                let elem = SolidColorRenderElement::from_buffer(
+                    &self.inactive_dim_overlay,
+                    window_render_loc,
+                    dim_alpha,
+                    Kind::Unspecified,
+                );
+                push(elem.into());
+            }
+        }
+
         // If we're resizing, try to render a shader, or a fallback.
         let mut pushed_resize = false;
         if let Some(resize) = &self.resize_animation {
@@ -1208,7 +1265,6 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         // If we're not resizing, render the window itself.
-        let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
         if !pushed_resize {
             let geo = Rectangle::new(window_render_loc, window_size);
             let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);

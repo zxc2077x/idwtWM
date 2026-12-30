@@ -207,6 +207,7 @@ return {
 
     layout = {
         gaps = 16,
+        inactive_dim = 0.15,
         center_focused_column = "never",
         preset_column_widths = {
             { proportion = 0.33333 },

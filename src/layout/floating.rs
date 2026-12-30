@@ -63,6 +63,9 @@ pub struct FloatingSpace<W: LayoutElement> {
     /// Scale of the output the space is on (and rounds its sizes to).
     scale: f64,
 
+    /// Overview zoom factor used to fade inactive dimming.
+    overview_zoom: f64,
+
     /// Clock for driving animations.
     clock: Clock,
 
@@ -217,6 +220,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
             view_size,
             working_area,
             scale,
+            overview_zoom: 1.,
             clock,
             options,
         }
@@ -266,6 +270,10 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.tiles.iter().any(Tile::are_transitions_ongoing) || !self.closing_windows.is_empty()
     }
 
+    pub fn set_overview_zoom(&mut self, zoom: f64) {
+        self.overview_zoom = zoom.clamp(0.0001, 1.);
+    }
+
     pub fn update_render_elements(
         &mut self,
         is_active: bool,
@@ -273,6 +281,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         layer: RenderLayer,
     ) {
         let active = self.active_window_id.clone();
+        let dim_scale = ((self.overview_zoom - 0.85) / 0.15).clamp(0., 1.) as f32;
         for (tile, offset) in self.tiles_with_offsets_mut() {
             // Skip tiles belonging to a different render layer.
             if layer.is_normal() == tile.is_moving_between_workspaces() {
@@ -284,6 +293,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
             let mut tile_view_rect = view_rect;
             tile_view_rect.loc -= offset + tile.render_offset();
+            tile.set_inactive_dim_scale(dim_scale);
             tile.update_render_elements(is_active, tile_view_rect);
         }
     }

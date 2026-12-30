@@ -380,6 +380,7 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn set_overview_zoom(&mut self, zoom: f64) {
         self.scrolling.set_overview_zoom(zoom);
+        self.floating.set_overview_zoom(zoom);
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {

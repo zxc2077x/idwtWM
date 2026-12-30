@@ -26,6 +26,7 @@ pub struct Layout {
     pub struts: Struts,
     pub background_color: Color,
     pub fullscreen_backdrop_color: Color,
+    pub inactive_dim: f64,
 }
 
 impl Default for Layout {
@@ -55,6 +56,7 @@ impl Default for Layout {
             ],
             background_color: DEFAULT_BACKGROUND_COLOR,
             fullscreen_backdrop_color: Color::from_array_unpremul([0., 0., 0., 1.]),
+            inactive_dim: 0.15,
         }
     }
 }
@@ -71,6 +73,7 @@ impl MergeWith<LayoutPart> for Layout {
             always_center_single_column,
             empty_workspace_above_first,
             gaps,
+            inactive_dim,
         );
 
         merge_clone!(
@@ -126,6 +129,7 @@ pub struct LayoutPart {
     pub struts: Option<Struts>,
     pub background_color: Option<Color>,
     pub fullscreen_backdrop_color: Option<Color>,
+    pub inactive_dim: Option<FloatOrInt<0, 1>>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]

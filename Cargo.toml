@@ -182,7 +182,7 @@ similar.opt-level = 3
 png.opt-level = 3
 
 [package.metadata.generate-rpm]
-version = "0.2.0"
+version = "0.3.0"
 assets = [
     { source = "target/release/niri", dest = "/usr/bin/", mode = "755" },
     { source = "resources/niri-session", dest = "/usr/bin/", mode = "755" },

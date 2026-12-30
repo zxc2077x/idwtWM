@@ -255,6 +255,9 @@ struct TileData {
     /// This is window height, not tile height, so it excludes tile decorations.
     height: WindowHeight,
 
+    /// Relative width weight when multiple tiles share a row.
+    width_weight: f64,
+
     /// Cached actual size of the tile.
     size: Size<f64, Logical>,
 
@@ -1056,6 +1059,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             if let WindowHeight::Auto { weight } = &mut column.data[0].height {
                 *weight = 1.;
             }
+            column.data[0].width_weight = 1.;
         }
 
         if let Some(resize) = &self.interactive_resize {
@@ -3409,7 +3413,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 dx = -dx;
             };
 
-            if is_centering {
+            if is_centering && (col.tiles.len() == 1 || col.display_mode == ColumnDisplay::Tabbed) {
                 dx *= 2.;
             }
 
@@ -3724,6 +3728,7 @@ impl TileData {
     pub fn new<W: LayoutElement>(tile: &Tile<W>, height: WindowHeight) -> Self {
         let mut rv = Self {
             height,
+            width_weight: 1.,
             size: Size::default(),
             interactively_resizing_by_left_edge: false,
         };
@@ -4417,25 +4422,63 @@ impl<W: LayoutElement> Column<W> {
             }
         } else {
             let gaps_total = self.options.layout.gaps * (self.tiles.len() + 1) as f64;
-            let share_w = f64::max(
-                1.,
-                (working_size.w - gaps_total - extra_size.w) / self.tiles.len() as f64,
-            );
+            let avail_w = f64::max(1., working_size.w - gaps_total - extra_size.w);
+
+            let mut widths = vec![0.; self.tiles.len()];
+            let mut fixed = vec![false; self.tiles.len()];
+            let mut remaining_w = avail_w;
+
+            loop {
+                let weight_sum: f64 = self
+                    .data
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !fixed[*i])
+                    .map(|(_, d)| d.width_weight.max(0.01))
+                    .sum();
+
+                if weight_sum <= 0. {
+                    break;
+                }
+
+                let pass_remaining = remaining_w;
+                let mut newly_fixed = false;
+                for i in 0..self.tiles.len() {
+                    if fixed[i] {
+                        continue;
+                    }
+                    let w = pass_remaining * (self.data[i].width_weight.max(0.01) / weight_sum);
+                    let mut clamped = w.max(min_size[i].w);
+                    if max_size[i].w > 0. {
+                        clamped = clamped.min(max_size[i].w);
+                    }
+                    if (clamped - w).abs() > 0.01 {
+                        widths[i] = clamped;
+                        fixed[i] = true;
+                        remaining_w = (remaining_w - clamped).max(0.);
+                        newly_fixed = true;
+                    } else {
+                        widths[i] = clamped;
+                    }
+                }
+
+                if !newly_fixed {
+                    break;
+                }
+            }
 
             for (tile_idx, tile) in self.tiles.iter_mut().enumerate() {
-                let mut w = share_w;
-                if max_size[tile_idx].w > 0. {
-                    w = f64::min(w, max_size[tile_idx].w);
-                }
-                w = f64::max(w, min_size[tile_idx].w);
-
                 let mut h = max_tile_height;
                 if max_size[tile_idx].h > 0. {
                     h = f64::min(h, max_size[tile_idx].h);
                 }
                 h = f64::max(h, min_size[tile_idx].h);
 
-                tile.request_tile_size(Size::from((w, h)), animate, Some(transaction.clone()));
+                tile.request_tile_size(
+                    Size::from((widths[tile_idx], h)),
+                    animate,
+                    Some(transaction.clone()),
+                );
             }
         }
     }
@@ -4548,7 +4591,8 @@ impl<W: LayoutElement> Column<W> {
     fn toggle_width(&mut self, tile_idx: Option<usize>, forwards: bool) {
         let tile_idx = tile_idx.unwrap_or(self.active_tile_idx);
 
-        let preset_idx = if self.is_full_width || self.is_pending_maximized {
+        let is_split_row = self.tiles.len() > 1 && self.display_mode != ColumnDisplay::Tabbed;
+        let preset_idx = if self.is_full_width || self.is_pending_maximized || is_split_row {
             None
         } else {
             self.preset_width_idx
@@ -4593,7 +4637,9 @@ impl<W: LayoutElement> Column<W> {
         let preset = self.options.layout.preset_column_widths[preset_idx];
         self.set_column_width(SizeChange::from(preset), Some(tile_idx), true);
 
-        self.preset_width_idx = Some(preset_idx);
+        if !is_split_row {
+            self.preset_width_idx = Some(preset_idx);
+        }
     }
 
     fn toggle_full_width(&mut self) {
@@ -4609,6 +4655,61 @@ impl<W: LayoutElement> Column<W> {
     }
 
     fn set_column_width(&mut self, change: SizeChange, tile_idx: Option<usize>, animate: bool) {
+        if self.tiles.len() > 1 && self.display_mode != ColumnDisplay::Tabbed {
+            let tile_idx = tile_idx.unwrap_or(self.active_tile_idx);
+            let gaps_total = self.options.layout.gaps * (self.tiles.len() + 1) as f64;
+            let avail_w = f64::max(
+                1.,
+                self.working_area.size.w - gaps_total - self.extra_size().w,
+            );
+            let total_weight: f64 = self.data.iter().map(|d| d.width_weight.max(0.01)).sum();
+            let current_share = self.data[tile_idx].width_weight.max(0.01) / total_weight;
+            let current_px = avail_w * current_share;
+
+            let min_share = f64::min(0.1, 0.5 / self.tiles.len() as f64);
+            let max_share = 1. - min_share * (self.tiles.len() - 1) as f64;
+
+            let target_share = match change {
+                SizeChange::SetFixed(fixed) => {
+                    let tile = &self.tiles[tile_idx];
+                    tile.tile_width_for_window_width(f64::from(fixed)) / avail_w
+                }
+                SizeChange::SetProportion(proportion) => proportion / 100.,
+                SizeChange::AdjustFixed(delta) => (current_px + f64::from(delta)) / avail_w,
+                SizeChange::AdjustProportion(delta) => current_share + delta / 100.,
+            }
+            .clamp(min_share, max_share);
+
+            let other_weight_sum: f64 = self
+                .data
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != tile_idx)
+                .map(|(_, d)| d.width_weight.max(0.01))
+                .sum();
+            let scale_total = self.tiles.len() as f64;
+            let remaining_share = 1. - target_share;
+
+            for (i, data) in self.data.iter_mut().enumerate() {
+                if i == tile_idx {
+                    data.width_weight = target_share * scale_total;
+                } else {
+                    let frac = if other_weight_sum > 0. {
+                        data.width_weight.max(0.01) / other_weight_sum
+                    } else {
+                        1. / (self.tiles.len() - 1) as f64
+                    };
+                    data.width_weight = remaining_share * frac * scale_total;
+                }
+            }
+
+            self.preset_width_idx = None;
+            self.is_full_width = false;
+            self.is_pending_maximized = false;
+            self.update_tile_sizes(animate);
+            return;
+        }
+
         let current = if self.is_full_width || self.is_pending_maximized {
             ColumnWidth::Proportion(1.)
         } else {
@@ -4747,6 +4848,11 @@ impl<W: LayoutElement> Column<W> {
         } else {
             let tile_idx = tile_idx.unwrap_or(self.active_tile_idx);
             self.data[tile_idx].height = WindowHeight::auto_1();
+            if self.tiles.len() > 1 {
+                for data in &mut self.data {
+                    data.width_weight = 1.;
+                }
+            }
         }
 
         self.update_tile_sizes(true);
@@ -4972,6 +5078,7 @@ impl<W: LayoutElement> Column<W> {
 
         let dummy = TileData {
             height: WindowHeight::auto_1(),
+            width_weight: 1.,
             size: Size::default(),
             interactively_resizing_by_left_edge: false,
         };

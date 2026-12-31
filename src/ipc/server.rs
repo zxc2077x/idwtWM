@@ -521,6 +521,7 @@ fn make_ipc_window(
     mapped: &Mapped,
     workspace_id: Option<WorkspaceId>,
     layout: WindowLayout,
+    is_scratchpad: bool,
 ) -> niri_ipc::Window {
     with_toplevel_role(mapped.toplevel(), |role| niri_ipc::Window {
         id: mapped.id().get(),
@@ -531,6 +532,7 @@ fn make_ipc_window(
         is_focused: mapped.is_focused(),
         is_floating: mapped.is_floating(),
         is_pinned: mapped.is_pinned(),
+        is_scratchpad,
         is_urgent: mapped.is_urgent(),
         layout,
         focus_timestamp: mapped.get_focus_timestamp().map(Timestamp::from),
@@ -717,8 +719,10 @@ impl State {
                 focused_id = Some(id);
             }
 
+            let is_scratchpad = layout.is_window_scratchpad(&mapped.window);
+
             let Some(ipc_win) = state.windows.get(&id) else {
-                let window = make_ipc_window(mapped, ws_id, window_layout);
+                let window = make_ipc_window(mapped, ws_id, window_layout, is_scratchpad);
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             };
@@ -726,14 +730,15 @@ impl State {
             let workspace_id = ws_id.map(|id| id.get());
             let mut changed = ipc_win.workspace_id != workspace_id
                 || ipc_win.is_floating != mapped.is_floating()
-                || ipc_win.is_pinned != mapped.is_pinned();
+                || ipc_win.is_pinned != mapped.is_pinned()
+                || ipc_win.is_scratchpad != is_scratchpad;
 
             changed |= with_toplevel_role(mapped.toplevel(), |role| {
                 ipc_win.title != role.title || ipc_win.app_id != role.app_id
             });
 
             if changed {
-                let window = make_ipc_window(mapped, ws_id, window_layout);
+                let window = make_ipc_window(mapped, ws_id, window_layout, is_scratchpad);
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             }

@@ -731,6 +731,10 @@ fn print_window(window: &Window) {
         "  Is pinned: {}",
         if window.is_pinned { "yes" } else { "no" }
     );
+    println!(
+        "  Is scratchpad: {}",
+        if window.is_scratchpad { "yes" } else { "no" }
+    );
 
     if let Some(pid) = window.pid {
         println!("  PID: {pid}");

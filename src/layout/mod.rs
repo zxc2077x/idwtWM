@@ -31,7 +31,7 @@
 //! workspace just like any other. Then they come back, reconnect the second monitor, and now we
 //! don't want an unassuming workspace to end up on it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
@@ -361,6 +361,10 @@ pub struct Layout<W: LayoutElement> {
     last_active_workspace_id: HashMap<String, WorkspaceId>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
+    /// Hidden scratchpad tiles waiting to be toggled onto the active workspace.
+    scratchpad: VecDeque<Tile<W>>,
+    /// Window ids of scratchpad tiles currently shown as floating windows.
+    scratchpad_shown: Vec<W::Id>,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
     /// Clock for driving animations.
@@ -726,6 +730,8 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            scratchpad: VecDeque::new(),
+            scratchpad_shown: Vec::new(),
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
@@ -751,6 +757,8 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            scratchpad: VecDeque::new(),
+            scratchpad_shown: Vec::new(),
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
@@ -1159,6 +1167,23 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         transaction: Transaction,
     ) -> Option<RemovedTile<W>> {
+        self.scratchpad_shown.retain(|id| id != window);
+
+        if let Some(pos) = self
+            .scratchpad
+            .iter()
+            .position(|tile| tile.window().id() == window)
+        {
+            let tile = self.scratchpad.remove(pos).unwrap();
+            let width = scrolling::ColumnWidth::Fixed(tile.tile_expected_or_current_size().w);
+            return Some(RemovedTile {
+                tile,
+                width,
+                is_full_width: false,
+                is_floating: true,
+            });
+        }
+
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting { window_id, .. } => {
@@ -1260,6 +1285,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn update_window(&mut self, window: &W::Id, serial: Option<Serial>) {
+        if let Some(tile) = self
+            .scratchpad
+            .iter_mut()
+            .find(|tile| tile.window().id() == window)
+        {
+            if let Some(serial) = serial {
+                tile.window_mut().on_commit(serial);
+            }
+
+            tile.update_window();
+            return;
+        }
+
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 // Do this before calling update_window() so it can get up-to-date info.
@@ -1410,6 +1448,14 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(tile) = self
+            .scratchpad
+            .iter()
+            .find(|tile| tile.window().is_wl_surface(wl_surface))
+        {
+            return Some((tile.window(), None));
+        }
+
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -1440,6 +1486,14 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().is_wl_surface(wl_surface) {
                 return Some((move_.tile.window_mut(), Some(&move_.output)));
             }
+        }
+
+        if let Some(tile) = self
+            .scratchpad
+            .iter_mut()
+            .find(|tile| tile.window().is_wl_surface(wl_surface))
+        {
+            return Some((tile.window_mut(), None));
         }
 
         match &mut self.monitor_set {
@@ -1498,6 +1552,14 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(tile) = self
+            .scratchpad
+            .iter()
+            .find(|tile| tile.window().id() == window)
+        {
+            return Rectangle::from_size(tile.window_size());
+        }
+
         self.workspaces()
             .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
             .unwrap()
@@ -1545,6 +1607,14 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if self
+            .scratchpad
+            .iter()
+            .any(|tile| tile.window().id() == window)
+        {
+            return false;
+        }
+
         let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
             return true;
         };
@@ -1572,6 +1642,15 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == window {
                 return;
             }
+        }
+
+        if let Some(pos) = self
+            .scratchpad
+            .iter()
+            .position(|tile| tile.window().id() == window)
+        {
+            self.summon_scratchpad_tile(pos);
+            return;
         }
 
         let MonitorSet::Normal {
@@ -1608,6 +1687,14 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == window {
                 return;
             }
+        }
+
+        if self
+            .scratchpad
+            .iter()
+            .any(|tile| tile.window().id() == window)
+        {
+            return;
         }
 
         let MonitorSet::Normal {
@@ -1731,6 +1818,11 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window(), Some(&move_.output), None, layout);
         }
 
+        for tile in &self.scratchpad {
+            let layout = tile.ipc_layout_template();
+            f(tile.window(), None, None, layout);
+        }
+
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -1754,6 +1846,10 @@ impl<W: LayoutElement> Layout<W> {
     pub fn with_windows_mut(&mut self, mut f: impl FnMut(&mut W, Option<&Output>)) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             f(move_.tile.window_mut(), Some(&move_.output));
+        }
+
+        for tile in &mut self.scratchpad {
+            f(tile.window_mut(), None);
         }
 
         match &mut self.monitor_set {
@@ -2968,6 +3064,10 @@ impl<W: LayoutElement> Layout<W> {
             move_.tile.update_shaders();
         }
 
+        for tile in &mut self.scratchpad {
+            tile.update_shaders();
+        }
+
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -3115,6 +3215,20 @@ impl<W: LayoutElement> Layout<W> {
                 .with_merged_layout(move_.workspace_config.as_ref().map(|(_, c)| c))
                 .adjusted_for_scale(scale);
             move_.tile.update_config(view_size, scale, Rc::new(options));
+        }
+
+        let scratchpad_view_size = match &self.monitor_set {
+            MonitorSet::Normal {
+                monitors,
+                active_monitor_idx,
+                ..
+            } => output_size(&monitors[*active_monitor_idx].output),
+            MonitorSet::NoOutputs { .. } => Size::from((1280., 720.)),
+        };
+        for tile in &mut self.scratchpad {
+            let scale = tile.scale();
+            let tile_opts = Rc::new(Options::clone(&options).adjusted_for_scale(scale));
+            tile.update_config(scratchpad_view_size, scale, tile_opts);
         }
 
         match &mut self.monitor_set {
@@ -3324,11 +3438,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            self.workspaces_mut().find(|ws| ws.has_window(window))
         } else {
             self.active_workspace_mut()
         };
@@ -3337,6 +3447,7 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         workspace.toggle_window_floating(window);
+        self.prune_scratchpad_shown();
     }
 
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
@@ -3350,11 +3461,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            self.workspaces_mut().find(|ws| ws.has_window(window))
         } else {
             self.active_workspace_mut()
         };
@@ -3363,6 +3470,7 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         workspace.set_window_floating(window, floating);
+        self.prune_scratchpad_shown();
     }
 
     pub fn toggle_window_pinned(&mut self, window: Option<&W::Id>) {
@@ -3391,6 +3499,165 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         workspace.toggle_window_pinned(window);
+    }
+
+    pub fn is_window_scratchpad(&self, window: &W::Id) -> bool {
+        self.scratchpad
+            .iter()
+            .any(|tile| tile.window().id() == window)
+            || self.scratchpad_shown.iter().any(|id| id == window)
+    }
+
+    fn prune_scratchpad_shown(&mut self) {
+        let shown = mem::take(&mut self.scratchpad_shown);
+        self.scratchpad_shown = shown
+            .into_iter()
+            .filter(|id| {
+                self.workspaces()
+                    .any(|(_, _, ws)| ws.has_window(id) && ws.is_floating(id))
+            })
+            .collect();
+    }
+
+    fn summon_scratchpad_tile(&mut self, idx: usize) -> bool {
+        let Some(mut tile) = self.scratchpad.remove(idx) else {
+            return false;
+        };
+
+        let win_id = tile.window().id().clone();
+        tile.stop_move_animations();
+        tile.restore_to_floating = true;
+        tile.window_mut().set_pinned(false);
+        let width = scrolling::ColumnWidth::Fixed(tile.tile_expected_or_current_size().w);
+
+        match &mut self.monitor_set {
+            MonitorSet::Normal {
+                monitors,
+                active_monitor_idx,
+                ..
+            } => {
+                let mon = &mut monitors[*active_monitor_idx];
+                let ws_id = mon.workspaces[mon.active_workspace_idx].id();
+                mon.add_tile(
+                    tile,
+                    MonitorAddWindowTarget::Workspace {
+                        id: ws_id,
+                        column_idx: None,
+                    },
+                    ActivateWindow::Yes,
+                    false,
+                    width,
+                    false,
+                    true,
+                    None,
+                );
+            }
+            MonitorSet::NoOutputs { workspaces } => {
+                if workspaces.is_empty() {
+                    workspaces.push(Workspace::new_no_outputs(
+                        self.clock.clone(),
+                        self.options.clone(),
+                    ));
+                }
+                workspaces[0].add_tile(
+                    tile,
+                    WorkspaceAddWindowTarget::Auto,
+                    ActivateWindow::Yes,
+                    width,
+                    false,
+                    true,
+                    None,
+                );
+            }
+        }
+
+        if !self.scratchpad_shown.iter().any(|id| id == &win_id) {
+            self.scratchpad_shown.push(win_id);
+        }
+        true
+    }
+
+    fn hide_window_into_scratchpad(&mut self, window: &W::Id, push_front: bool) -> bool {
+        if self
+            .scratchpad
+            .iter()
+            .any(|tile| tile.window().id() == window)
+        {
+            return false;
+        }
+
+        let working_size = self.active_workspace().map(|ws| ws.working_area().size);
+
+        let Some(mut removed) = self.remove_window(window, Transaction::new()) else {
+            return false;
+        };
+
+        removed.tile.stop_move_animations();
+        removed.tile.restore_to_floating = true;
+        removed.tile.window_mut().set_pinned(false);
+        removed.tile.window_mut().set_activated(false);
+
+        if !removed.is_floating && removed.tile.floating_window_size.is_none() {
+            if let Some(area) = working_size {
+                let w = (area.w * 0.72).round().max(320.) as i32;
+                let h = (area.h * 0.72).round().max(240.) as i32;
+                removed.tile.floating_window_size = Some(Size::from((w, h)));
+            }
+        }
+
+        if push_front {
+            self.scratchpad.push_front(removed.tile);
+        } else {
+            self.scratchpad.push_back(removed.tile);
+        }
+        true
+    }
+
+    pub fn move_window_to_scratchpad(&mut self, window: Option<&W::Id>) {
+        let target = window
+            .cloned()
+            .or_else(|| self.focus().map(|w| w.id().clone()));
+        let Some(win_id) = target else {
+            return;
+        };
+        self.hide_window_into_scratchpad(&win_id, true);
+    }
+
+    pub fn toggle_scratchpad(&mut self) {
+        self.prune_scratchpad_shown();
+
+        let focused_id = self.focus().map(|w| w.id().clone());
+        let active_shown = self.active_workspace().and_then(|ws| {
+            if let Some(ref fid) = focused_id {
+                if self.scratchpad_shown.iter().any(|id| id == fid)
+                    && ws.has_window(fid)
+                    && ws.is_floating(fid)
+                {
+                    return Some(fid.clone());
+                }
+            }
+            self.scratchpad_shown
+                .iter()
+                .rev()
+                .find(|id| ws.has_window(id) && ws.is_floating(id))
+                .cloned()
+        });
+
+        if let Some(win_id) = active_shown {
+            self.hide_window_into_scratchpad(&win_id, false);
+            return;
+        }
+
+        if let Some(other_id) = self.scratchpad_shown.last().cloned() {
+            if self.hide_window_into_scratchpad(&other_id, true) {
+                self.summon_scratchpad_tile(0);
+                return;
+            }
+        }
+
+        if !self.scratchpad.is_empty() {
+            self.summon_scratchpad_tile(0);
+        }
     }
 
     pub fn focus_floating(&mut self) {
@@ -5071,6 +5338,16 @@ impl<W: LayoutElement> Layout<W> {
             });
         }
 
+        for tile in &mut self.scratchpad {
+            let win = tile.window_mut();
+            win.set_active_in_column(true);
+            win.set_floating(true);
+            win.set_activated(false);
+            win.set_interactive_resize(None);
+            win.send_pending_configure();
+            win.refresh();
+        }
+
         match &mut self.monitor_set {
             MonitorSet::Normal {
                 monitors,
@@ -5176,11 +5453,13 @@ impl<W: LayoutElement> Layout<W> {
             .map(|move_| (self.monitor_for_output(&move_.output), move_.tile.window()))
             .into_iter();
 
+        let scratchpad_windows = self.scratchpad.iter().map(|tile| (None, tile.window()));
+
         let rest = self
             .workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
 
-        moving_window.chain(rest)
+        moving_window.chain(scratchpad_windows).chain(rest)
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {

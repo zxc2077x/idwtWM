@@ -1112,6 +1112,16 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Move a window into the hidden scratchpad.
+    MoveWindowToScratchpad {
+        /// Id of the window to move into the scratchpad.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
+    /// Show or hide the scratchpad floating window on the active workspace.
+    ToggleScratchpad {},
     /// Move the focused window to the floating layout.
     MoveWindowToFloating {
         /// Id of the window to move.
@@ -1688,6 +1698,9 @@ pub struct Window {
     /// Whether this window is pinned across workspaces.
     #[serde(default)]
     pub is_pinned: bool,
+    /// Whether this window belongs to the scratchpad.
+    #[serde(default)]
+    pub is_scratchpad: bool,
     /// Whether this window requests your attention.
     pub is_urgent: bool,
     /// Position- and size-related properties of the window.

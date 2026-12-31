@@ -153,6 +153,8 @@ local binds = {
     -- Floating & tabbed display
     ["Mod+V"]       = "toggle_window_floating",
     ["Mod+Alt+P"] = "toggle_window_pinned",
+    ["Mod+Shift+S"] = "move_window_to_scratchpad",
+    ["Mod+S"]       = "toggle_scratchpad",
     ["Mod+Shift+V"] = "switch_focus_between_floating_and_tiling",
     ["Mod+W"]       = "toggle_column_tabbed_display",
 

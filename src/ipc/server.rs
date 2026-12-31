@@ -572,20 +572,23 @@ impl State {
             xkb.active_layout().0 as u8
         });
 
-        let Some(server) = &self.niri.ipc_server else {
-            return;
-        };
+        {
+            let Some(server) = &self.niri.ipc_server else {
+                return;
+            };
 
-        let mut state = server.event_stream_state.borrow_mut();
-        let state = &mut state.keyboard_layouts;
+            let mut state = server.event_stream_state.borrow_mut();
+            let state = &mut state.keyboard_layouts;
 
-        if state.keyboard_layouts.as_ref().unwrap().current_idx == idx {
-            return;
+            if state.keyboard_layouts.as_ref().unwrap().current_idx == idx {
+                return;
+            }
+
+            let event = Event::KeyboardLayoutSwitched { idx };
+            state.apply(event.clone());
+            server.send_event(event);
         }
-
-        let event = Event::KeyboardLayoutSwitched { idx };
-        state.apply(event.clone());
-        server.send_event(event);
+        self.dispatch_lua_hook("on_keyboard_layout", &serde_json::json!({ "idx": idx }));
     }
 
     pub fn ipc_refresh_layout(&mut self) {
@@ -595,6 +598,7 @@ impl State {
     }
 
     fn ipc_refresh_workspaces(&mut self) {
+        let switched_ws = {
         let Some(server) = &self.niri.ipc_server else {
             return;
         };
@@ -603,6 +607,11 @@ impl State {
 
         let mut state = server.event_stream_state.borrow_mut();
         let state = &mut state.workspaces;
+        let prev_focused_ws_id = state
+            .workspaces
+            .values()
+            .find(|ws| ws.is_focused)
+            .map(|ws| ws.id);
 
         let mut events = Vec::new();
         let layout = &self.niri.layout;
@@ -691,9 +700,31 @@ impl State {
             state.apply(event.clone());
             server.send_event(event);
         }
+
+        if prev_focused_ws_id.is_some() && prev_focused_ws_id != focused_ws_id {
+            focused_ws_id
+                .and_then(|id| state.workspaces.get(&id))
+                .map(|ws| {
+                    serde_json::json!({
+                        "id": ws.id,
+                        "idx": ws.idx,
+                        "name": ws.name,
+                        "output": ws.output,
+                        "focused": ws.is_focused,
+                    })
+                })
+        } else {
+            None
+        }
+        };
+
+        if let Some(payload) = switched_ws {
+            self.dispatch_lua_hook("on_workspace_switch", &payload);
+        }
     }
 
     fn ipc_refresh_windows(&mut self) {
+        let hook_events = {
         let Some(server) = &self.niri.ipc_server else {
             return;
         };
@@ -704,6 +735,8 @@ impl State {
         let state = &mut state.windows;
 
         let mut events = Vec::new();
+        let mut hook_events: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        let mut opened_ids: HashSet<u64> = HashSet::new();
         let layout = &self.niri.layout;
 
         let mut batch_change_layouts: Vec<(u64, WindowLayout)> = Vec::new();
@@ -722,6 +755,7 @@ impl State {
             let is_scratchpad = layout.is_window_scratchpad(&mapped.window);
 
             let Some(ipc_win) = state.windows.get(&id) else {
+                opened_ids.insert(id);
                 let window = make_ipc_window(mapped, ws_id, window_layout, is_scratchpad);
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
@@ -796,26 +830,66 @@ impl State {
 
         for event in events {
             state.apply(event.clone());
-            server.send_event(event);
+            server.send_event(event.clone());
+            match event {
+                Event::WindowOpenedOrChanged { window } => {
+                    let is_new = opened_ids.contains(&window.id);
+                    let is_focused = window.is_focused;
+                    if let Ok(val) = serde_json::to_value(&window) {
+                        if is_new {
+                            hook_events.push(("on_window_open", val.clone()));
+                            if is_focused {
+                                hook_events.push(("on_window_focus", val));
+                            }
+                        } else {
+                            hook_events.push(("on_window_change", val));
+                        }
+                    }
+                }
+                Event::WindowClosed { id } => {
+                    hook_events.push(("on_window_close", serde_json::json!({ "id": id })));
+                }
+                Event::WindowFocusChanged { id } => {
+                    let payload = id
+                        .and_then(|win_id| state.windows.get(&win_id))
+                        .and_then(|win| serde_json::to_value(win).ok())
+                        .unwrap_or_else(|| serde_json::json!({ "id": id }));
+                    hook_events.push(("on_window_focus", payload));
+                }
+                _ => {}
+            }
+        }
+
+        hook_events
+        };
+
+        for (hook_name, payload) in hook_events {
+            self.dispatch_lua_hook(hook_name, &payload);
         }
     }
 
     pub fn ipc_refresh_overview(&mut self) {
-        let Some(server) = &self.niri.ipc_server else {
-            return;
-        };
-
-        let mut state = server.event_stream_state.borrow_mut();
-        let state = &mut state.overview;
         let is_open = self.niri.layout.is_overview_open();
+        {
+            let Some(server) = &self.niri.ipc_server else {
+                return;
+            };
 
-        if state.is_open == is_open {
-            return;
+            let mut state = server.event_stream_state.borrow_mut();
+            let state = &mut state.overview;
+
+            if state.is_open == is_open {
+                return;
+            }
+
+            let event = Event::OverviewOpenedOrClosed { is_open };
+            state.apply(event.clone());
+            server.send_event(event);
         }
-
-        let event = Event::OverviewOpenedOrClosed { is_open };
-        state.apply(event.clone());
-        server.send_event(event);
+        self.dispatch_lua_hook(
+            "on_overview_toggle",
+            &serde_json::json!({ "is_open": is_open }),
+        );
     }
 
     pub fn ipc_refresh_casts(&mut self) {
@@ -999,42 +1073,102 @@ impl State {
     }
 
     pub fn ipc_refresh_touchpad(&mut self) {
-        let Some(server) = &self.niri.ipc_server else {
-            return;
-        };
-
-        let mut state = server.event_stream_state.borrow_mut();
-        let state = &mut state.touchpad;
         let on = !self.niri.touchpad_disabled_by_toggle;
+        {
+            let Some(server) = &self.niri.ipc_server else {
+                return;
+            };
 
-        if state.on == on {
-            return;
+            let mut state = server.event_stream_state.borrow_mut();
+            let state = &mut state.touchpad;
+
+            if state.on == on {
+                return;
+            }
+
+            let event = Event::TouchpadToggled { on };
+            state.apply(event.clone());
+            server.send_event(event);
         }
-
-        let event = Event::TouchpadToggled { on };
-        state.apply(event.clone());
-        server.send_event(event);
+        self.dispatch_lua_hook("on_touchpad_toggle", &serde_json::json!({ "on": on }));
     }
 
     pub fn ipc_config_loaded(&mut self, failed: bool) {
-        let Some(server) = &self.niri.ipc_server else {
-            return;
-        };
-        let mut state = server.event_stream_state.borrow_mut();
+        {
+            let Some(server) = &self.niri.ipc_server else {
+                return;
+            };
+            let mut state = server.event_stream_state.borrow_mut();
 
-        let event = Event::ConfigLoaded { failed };
-        state.apply(event.clone());
-        server.send_event(event);
+            let event = Event::ConfigLoaded { failed };
+            state.apply(event.clone());
+            server.send_event(event);
+        }
+        self.dispatch_lua_hook(
+            "on_config_reload",
+            &serde_json::json!({ "failed": failed }),
+        );
     }
 
     pub fn ipc_screenshot_taken(&mut self, path: Option<String>) {
-        let Some(server) = &self.niri.ipc_server else {
-            return;
-        };
-        let mut state = server.event_stream_state.borrow_mut();
+        let hook_path = path.clone();
+        {
+            let Some(server) = &self.niri.ipc_server else {
+                return;
+            };
+            let mut state = server.event_stream_state.borrow_mut();
 
-        let event = Event::ScreenshotCaptured { path };
-        state.apply(event.clone());
-        server.send_event(event);
+            let event = Event::ScreenshotCaptured { path };
+            state.apply(event.clone());
+            server.send_event(event);
+        }
+        self.dispatch_lua_hook("on_screenshot", &serde_json::json!({ "path": hook_path }));
+    }
+
+    pub fn dispatch_lua_hook<P: serde::Serialize>(&mut self, hook_name: &str, payload: &P) {
+        let commands = {
+            let Some(hooks) = self.niri.lua_hooks.as_ref() else {
+                return;
+            };
+            if !hooks.has_hook(hook_name) {
+                return;
+            }
+            match hooks.dispatch(hook_name, payload) {
+                Ok(cmds) => cmds,
+                Err(err) => {
+                    warn!("Lua hook \"{hook_name}\" failed: {err}");
+                    return;
+                }
+            }
+        };
+
+        for cmd in commands {
+            match cmd {
+                niri_config::HookCommand::Log(msg) => {
+                    info!("[lua hook:{hook_name}] {msg}");
+                }
+                niri_config::HookCommand::Spawn(args) => {
+                    self.niri.event_loop.insert_idle(move |state| {
+                        state.niri.advance_animations();
+                        let time = InputTime::now();
+                        state.do_action(niri_config::Action::Spawn(args), false, time);
+                    });
+                }
+                niri_config::HookCommand::SpawnSh(command) => {
+                    self.niri.event_loop.insert_idle(move |state| {
+                        state.niri.advance_animations();
+                        let time = InputTime::now();
+                        state.do_action(niri_config::Action::SpawnSh(command), false, time);
+                    });
+                }
+                niri_config::HookCommand::Action(action) => {
+                    self.niri.event_loop.insert_idle(move |state| {
+                        state.niri.advance_animations();
+                        let time = InputTime::now();
+                        state.do_action(action, false, time);
+                    });
+                }
+            }
+        }
     }
 }

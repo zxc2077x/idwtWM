@@ -43,7 +43,7 @@ pub use crate::gestures::Gestures;
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
-pub use crate::lua::LuaConfigError;
+pub use crate::lua::{HookCommand, LuaConfigError, LuaHooksRuntime, LuaHooksSource};
 pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
@@ -81,6 +81,7 @@ pub struct Config {
     pub debug: Debug,
     pub workspaces: Vec<Workspace>,
     pub recent_windows: RecentWindows,
+    pub hooks_source: Option<LuaHooksSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,16 +335,35 @@ impl Config {
     }
 
     pub fn parse(path: &Path, text: &str) -> ConfigParseResult<Self, LuaConfigError> {
-        let (res, includes) = crate::lua::eval_lua_config::<LuaConfigPart>(Some(path), text);
+        let (res, includes) =
+            crate::lua::eval_lua_config_with_hooks::<LuaConfigPart>(Some(path), text);
         ConfigParseResult {
-            config: res.map(Config::from),
+            config: res.map(|(part, has_hooks)| {
+                let mut config = Config::from(part);
+                if has_hooks {
+                    config.hooks_source = Some(LuaHooksSource {
+                        path: Some(path.to_path_buf()),
+                        text: text.to_owned(),
+                    });
+                }
+                config
+            }),
             includes,
         }
     }
 
     pub fn parse_mem(text: &str) -> Result<Self, LuaConfigError> {
-        let (res, _) = crate::lua::eval_lua_config::<LuaConfigPart>(None, text);
-        res.map(Config::from)
+        let (res, _) = crate::lua::eval_lua_config_with_hooks::<LuaConfigPart>(None, text);
+        res.map(|(part, has_hooks)| {
+            let mut config = Config::from(part);
+            if has_hooks {
+                config.hooks_source = Some(LuaHooksSource {
+                    path: None,
+                    text: text.to_owned(),
+                });
+            }
+            config
+        })
     }
 
     pub fn parse_lua(path: &Path, text: &str) -> ConfigParseResult<Self, LuaConfigError> {

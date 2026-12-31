@@ -8,12 +8,56 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use miette::Diagnostic;
-use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value, VmState};
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_HOOK_STEP: u32 = 10_000;
 const LUA_MAX_TICKS: usize = 500; // 5,000,000 instructions
+const LUA_EVENT_HOOK_MAX_TICKS: usize = 50; // 500,000 instructions per event callback
+
+pub const VALID_HOOK_NAMES: &[&str] = &[
+    "on_window_open",
+    "on_window_change",
+    "on_window_close",
+    "on_window_focus",
+    "on_workspace_switch",
+    "on_overview_toggle",
+    "on_config_reload",
+    "on_screenshot",
+    "on_keyboard_layout",
+    "on_touchpad_toggle",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaHooksSource {
+    pub path: Option<PathBuf>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookCommand {
+    Spawn(Vec<String>),
+    SpawnSh(String),
+    Action(crate::Action),
+    Log(String),
+}
+
+pub struct LuaHooksRuntime {
+    lua: Lua,
+    ticks: Arc<AtomicUsize>,
+    commands: Rc<RefCell<Vec<HookCommand>>>,
+    registered: HashSet<String>,
+}
+
+impl fmt::Debug for LuaHooksRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LuaHooksRuntime")
+            .field("registered", &self.registered)
+            .finish()
+    }
+}
 
 thread_local! {
     static ACTIVE_BASE_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -134,33 +178,120 @@ fn resolve_module_path(base_dir: &Path, modname: &str) -> Result<PathBuf, mlua::
     )))
 }
 
-/// Evaluates a Lua config chunk in a sandboxed Lua 5.4 VM and deserializes the returned table.
-/// Returns the deserialized value alongside all files loaded via `require()` for hot-reloading.
-pub fn eval_lua_config<T: DeserializeOwned>(
-    path: Option<&Path>,
-    text: &str,
-) -> (Result<T, LuaConfigError>, Vec<PathBuf>) {
-    let includes: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
-    let res = eval_inner::<T>(path, text, Rc::clone(&includes));
-    let tracked = includes.borrow().clone();
-    (res, tracked)
+fn install_idwt_api(
+    lua: &Lua,
+    commands: Option<Rc<RefCell<Vec<HookCommand>>>>,
+) -> mlua::Result<()> {
+    let idwt = lua.create_table()?;
+
+    let spawn_q = commands.clone();
+    idwt.set(
+        "spawn",
+        lua.create_function(move |lua, cmd: Value| -> mlua::Result<()> {
+            let args: Vec<String> = match cmd {
+                Value::String(s) => vec![s.to_str()?.to_owned()],
+                Value::Table(t) => lua.from_value(Value::Table(t))?,
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "idwt.spawn() expects a string or array of strings",
+                    ));
+                }
+            };
+            if let Some(ref q) = spawn_q {
+                if !args.is_empty() {
+                    q.borrow_mut().push(HookCommand::Spawn(args));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+
+    let spawn_sh_q = commands.clone();
+    idwt.set(
+        "spawn_sh",
+        lua.create_function(move |_, cmd: String| -> mlua::Result<()> {
+            if let Some(ref q) = spawn_sh_q {
+                if !cmd.is_empty() {
+                    q.borrow_mut().push(HookCommand::SpawnSh(cmd));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+
+    let action_q = commands.clone();
+    idwt.set(
+        "action",
+        lua.create_function(move |lua, spec: Value| -> mlua::Result<()> {
+            let wrapper = lua.create_table()?;
+            wrapper.set("Mod+A", spec.clone())?;
+            let parsed_action = match lua.from_value::<crate::Binds>(Value::Table(wrapper)) {
+                Ok(mut binds) if binds.0.len() == 1 => match binds.0.remove(0).action {
+                    crate::BoundAction::Press(action) => Some(action),
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            let action = match parsed_action {
+                Some(action) => action,
+                None => {
+                    let ipc_action: niri_ipc::Action = lua.from_value(spec).map_err(|err| {
+                        mlua::Error::runtime(format!("idwt.action(): invalid action: {err}"))
+                    })?;
+                    crate::Action::from(ipc_action)
+                }
+            };
+
+            if let Some(ref q) = action_q {
+                q.borrow_mut().push(HookCommand::Action(action));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    let log_q = commands;
+    idwt.set(
+        "log",
+        lua.create_function(move |_, msg: Value| -> mlua::Result<()> {
+            let text = match msg {
+                Value::String(s) => s.to_str()?.to_owned(),
+                Value::Boolean(b) => b.to_string(),
+                Value::Integer(i) => i.to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::Nil => String::from("nil"),
+                other => format!("{other:?}"),
+            };
+            if let Some(ref q) = log_q {
+                q.borrow_mut().push(HookCommand::Log(text));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    lua.globals().set("idwt", idwt)?;
+    Ok(())
 }
 
-fn eval_inner<T: DeserializeOwned>(
+fn setup_lua_sandbox(
     path: Option<&Path>,
-    text: &str,
     includes: Rc<RefCell<Vec<PathBuf>>>,
-) -> Result<T, LuaConfigError> {
+    commands: Option<Rc<RefCell<Vec<HookCommand>>>>,
+) -> Result<(Lua, Arc<AtomicUsize>, Arc<AtomicUsize>), LuaConfigError> {
     let stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(stdlib, LuaOptions::default())?;
     lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES)?;
 
-    // Guard against accidental infinite loops freezing compositor startup.
+    // Guard against accidental infinite loops freezing the compositor.
     let ticks = Arc::new(AtomicUsize::new(0));
+    let max_ticks = Arc::new(AtomicUsize::new(LUA_MAX_TICKS));
+    let hook_ticks = Arc::clone(&ticks);
+    let hook_max = Arc::clone(&max_ticks);
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(LUA_HOOK_STEP),
         move |_lua, _debug| {
-            if ticks.fetch_add(1, Ordering::Relaxed) >= LUA_MAX_TICKS {
+            let limit = hook_max.load(Ordering::Relaxed);
+            if hook_ticks.fetch_add(1, Ordering::Relaxed) >= limit {
                 Err(mlua::Error::runtime(
                     "Lua config exceeded instruction limit (possible infinite loop)",
                 ))
@@ -177,6 +308,9 @@ fn eval_inner<T: DeserializeOwned>(
         lua.create_function(|_, key: String| Ok(std::env::var(key).ok()))?,
     )?;
     lua.globals().set("os", os_table)?;
+
+    // Expose `idwt` runtime API table (no-op during pure config parsing).
+    install_idwt_api(&lua, commands)?;
 
     // Expose sandboxed `require()` that records every loaded file for hot-reload.
     let base_dir = path.and_then(|p| p.parent()).map(Path::to_path_buf);
@@ -232,6 +366,145 @@ fn eval_inner<T: DeserializeOwned>(
     })?;
     lua.globals().set("require", require_fn)?;
 
+    Ok((lua, ticks, max_ticks))
+}
+
+fn validate_and_extract_hooks(
+    root: &Table,
+) -> Result<Option<(Table, HashSet<String>)>, LuaConfigError> {
+    let hooks_val: Value = root.get("hooks")?;
+    match hooks_val {
+        Value::Nil => Ok(None),
+        Value::Table(hooks_tbl) => {
+            let mut names = HashSet::new();
+            for pair in hooks_tbl.pairs::<Value, Value>() {
+                let (key, val) = pair?;
+                let name = match key {
+                    Value::String(s) => s.to_str()?.to_owned(),
+                    _ => {
+                        return Err(LuaConfigError::new(
+                            "hooks table keys must be strings",
+                        ));
+                    }
+                };
+                if !VALID_HOOK_NAMES.contains(&name.as_str()) {
+                    return Err(LuaConfigError::new(format!(
+                        "unknown Lua hook \"{name}\"; valid hooks are: {}",
+                        VALID_HOOK_NAMES.join(", ")
+                    )));
+                }
+                if !matches!(val, Value::Function(_)) {
+                    return Err(LuaConfigError::new(format!(
+                        "Lua hook \"{name}\" must be a function"
+                    )));
+                }
+                names.insert(name);
+            }
+            root.set("hooks", Value::Nil)?;
+            if names.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((hooks_tbl, names)))
+            }
+        }
+        _ => Err(LuaConfigError::new(
+            "hooks must be a table mapping hook names to functions",
+        )),
+    }
+}
+
+impl LuaHooksRuntime {
+    pub fn from_source(source: &LuaHooksSource) -> Result<Self, LuaConfigError> {
+        let includes: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let commands: Rc<RefCell<Vec<HookCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        let (lua, ticks, max_ticks) = setup_lua_sandbox(
+            source.path.as_deref(),
+            includes,
+            Some(Rc::clone(&commands)),
+        )?;
+
+        let chunk_name = source
+            .path
+            .as_deref()
+            .map(|p| format!("@{}", p.display()))
+            .unwrap_or_else(|| "@config.lua".to_string());
+
+        let value: Value = lua.load(&source.text).set_name(chunk_name).eval()?;
+        commands.borrow_mut().clear();
+
+        let (hooks_tbl, registered) = match value {
+            Value::Table(tbl) => match validate_and_extract_hooks(&tbl)? {
+                Some(found) => found,
+                None => (lua.create_table()?, HashSet::new()),
+            },
+            _ => (lua.create_table()?, HashSet::new()),
+        };
+
+        lua.globals().set("__idwt_hooks", hooks_tbl)?;
+        max_ticks.store(LUA_EVENT_HOOK_MAX_TICKS, Ordering::Relaxed);
+
+        Ok(Self {
+            lua,
+            ticks,
+            commands,
+            registered,
+        })
+    }
+
+    pub fn has_hook(&self, name: &str) -> bool {
+        self.registered.contains(name)
+    }
+
+    pub fn dispatch<P: Serialize>(
+        &self,
+        name: &str,
+        payload: &P,
+    ) -> Result<Vec<HookCommand>, LuaConfigError> {
+        if !self.registered.contains(name) {
+            return Ok(Vec::new());
+        }
+
+        self.ticks.store(0, Ordering::Relaxed);
+        self.commands.borrow_mut().clear();
+
+        let hooks_tbl: Table = self.lua.globals().get("__idwt_hooks")?;
+        let func: Function = hooks_tbl.get(name)?;
+        let arg = self.lua.to_value(payload)?;
+        let call_res = func.call::<()>(arg);
+        let cmds = std::mem::take(&mut *self.commands.borrow_mut());
+        call_res?;
+        Ok(cmds)
+    }
+}
+
+/// Evaluates a Lua config chunk in a sandboxed Lua 5.4 VM and deserializes the returned table.
+/// Returns the deserialized value alongside all files loaded via `require()` for hot-reloading.
+pub fn eval_lua_config<T: DeserializeOwned>(
+    path: Option<&Path>,
+    text: &str,
+) -> (Result<T, LuaConfigError>, Vec<PathBuf>) {
+    let (res, tracked) = eval_lua_config_with_hooks::<T>(path, text);
+    (res.map(|(parsed, _)| parsed), tracked)
+}
+
+/// Evaluates a Lua config chunk, validating any `hooks` table and reporting whether hooks exist.
+pub fn eval_lua_config_with_hooks<T: DeserializeOwned>(
+    path: Option<&Path>,
+    text: &str,
+) -> (Result<(T, bool), LuaConfigError>, Vec<PathBuf>) {
+    let includes: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let res = eval_inner_with_hooks::<T>(path, text, Rc::clone(&includes));
+    let tracked = includes.borrow().clone();
+    (res, tracked)
+}
+
+fn eval_inner_with_hooks<T: DeserializeOwned>(
+    path: Option<&Path>,
+    text: &str,
+    includes: Rc<RefCell<Vec<PathBuf>>>,
+) -> Result<(T, bool), LuaConfigError> {
+    let (lua, _ticks, _max_ticks) = setup_lua_sandbox(path, Rc::clone(&includes), None)?;
+
     let chunk_name = path
         .map(|p| format!("@{}", p.display()))
         .unwrap_or_else(|| "@config.lua".to_string());
@@ -241,10 +514,16 @@ fn eval_inner<T: DeserializeOwned>(
         value = Value::Table(lua.create_table()?);
     }
 
+    let has_hooks = if let Value::Table(ref tbl) = value {
+        validate_and_extract_hooks(tbl)?.is_some()
+    } else {
+        false
+    };
+
     let base_dir_for_de = path.and_then(|p| p.parent()).map(Path::to_path_buf);
     let _path_guard = PathContextGuard::enter(base_dir_for_de, Rc::clone(&includes));
     let parsed: T = lua.from_value(value)?;
-    Ok(parsed)
+    Ok((parsed, has_hooks))
 }
 
 #[cfg(test)]
@@ -620,6 +899,84 @@ mod tests {
         .is_err());
         assert!(Config::parse_lua_mem(
             r#"return { workspaces = { "Dev", "dev" } }"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn eval_lua_hooks_and_dispatch() {
+        use crate::{Action, Config, WorkspaceReference};
+
+        let src = r#"
+            return {
+                hooks = {
+                    on_window_open = function(win)
+                        idwt.log("opened:" .. (win.app_id or "none"))
+                        idwt.spawn({ "notify-send", "Opened", win.title or "" })
+                        idwt.spawn_sh("echo hi")
+                        idwt.action("toggle_window_pinned")
+                        idwt.action({ focus_workspace = 2 })
+                        idwt.action({ ToggleWindowPinned = { id = win.id } })
+                    end,
+                    on_overview_toggle = function(ev)
+                        while true do end
+                    end,
+                },
+            }
+        "#;
+
+        let cfg = Config::parse_lua_mem(src).unwrap();
+        let hooks_src = cfg.hooks_source.as_ref().expect("hooks_source should be set");
+        let rt = LuaHooksRuntime::from_source(hooks_src).unwrap();
+        assert!(rt.has_hook("on_window_open"));
+        assert!(!rt.has_hook("on_window_close"));
+
+        #[derive(Serialize)]
+        struct FakeWin<'a> {
+            id: u64,
+            app_id: &'a str,
+            title: &'a str,
+        }
+
+        let cmds = rt
+            .dispatch(
+                "on_window_open",
+                &FakeWin {
+                    id: 42,
+                    app_id: "kitty",
+                    title: "Terminal",
+                },
+            )
+            .unwrap();
+        assert_eq!(cmds.len(), 6);
+        assert_eq!(cmds[0], HookCommand::Log(String::from("opened:kitty")));
+        assert_eq!(
+            cmds[1],
+            HookCommand::Spawn(vec![
+                String::from("notify-send"),
+                String::from("Opened"),
+                String::from("Terminal"),
+            ])
+        );
+        assert_eq!(cmds[2], HookCommand::SpawnSh(String::from("echo hi")));
+        assert_eq!(cmds[3], HookCommand::Action(Action::ToggleWindowPinned));
+        assert_eq!(
+            cmds[4],
+            HookCommand::Action(Action::FocusWorkspace(WorkspaceReference::Index(2), false))
+        );
+        assert_eq!(cmds[5], HookCommand::Action(Action::ToggleWindowPinnedById(42)));
+
+        // Infinite loop in a hook must be caught cleanly by the instruction limit.
+        let loop_err = rt.dispatch("on_overview_toggle", &true).unwrap_err();
+        assert!(loop_err.to_string().contains("instruction limit"));
+
+        // Unknown hook names and non-function hook values must fail config validation.
+        assert!(Config::parse_lua_mem(
+            r#"return { hooks = { on_unknown_event = function() end } }"#
+        )
+        .is_err());
+        assert!(Config::parse_lua_mem(
+            r#"return { hooks = { on_window_open = "not_a_fn" } }"#
         )
         .is_err());
     }

@@ -231,6 +231,8 @@ pub struct Niri {
 
     pub config_file_watcher: Option<Watcher>,
 
+    pub lua_hooks: Option<niri_config::LuaHooksRuntime>,
+
     pub event_loop: LoopHandle<'static, State>,
     pub scheduler: Scheduler<()>,
     pub stop_signal: LoopSignal,
@@ -2062,6 +2064,21 @@ impl State {
             *CHILD_DISPLAY.write().unwrap() = display_name;
         }
 
+        // Reload Lua event hooks runtime from the updated config.
+        let new_lua_hooks = {
+            let cfg = self.niri.config.borrow();
+            cfg.hooks_source.as_ref().and_then(|src| {
+                match niri_config::LuaHooksRuntime::from_source(src) {
+                    Ok(rt) => Some(rt),
+                    Err(err) => {
+                        warn!("error reloading Lua hooks runtime: {err}");
+                        None
+                    }
+                }
+            })
+        };
+        self.niri.lua_hooks = new_lua_hooks;
+
         // Can't really update xdg-decoration settings since we have to hide the globals for CSD
         // due to the SDL2 bug... I don't imagine clients are prepared for the xdg-decoration
         // global suddenly appearing? Either way, right now it's live-reloaded in a sense that new
@@ -3021,11 +3038,22 @@ impl Niri {
             )
             .unwrap();
 
+        let lua_hooks = config_.hooks_source.as_ref().and_then(|src| {
+            match niri_config::LuaHooksRuntime::from_source(src) {
+                Ok(rt) => Some(rt),
+                Err(err) => {
+                    warn!("error initializing Lua hooks runtime: {err}");
+                    None
+                }
+            }
+        });
+
         drop(config_);
         let mut niri = Self {
             config,
             config_file_output_config,
             config_file_watcher: None,
+            lua_hooks,
 
             event_loop,
             scheduler,

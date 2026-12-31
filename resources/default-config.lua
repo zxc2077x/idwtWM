@@ -266,5 +266,18 @@ return {
         },
     },
 
+    -- Optional Lua event hooks (uncomment to automate actions on compositor events).
+    -- Supported hooks: on_window_open, on_window_change, on_window_close, on_window_focus,
+    -- on_workspace_switch, on_overview_toggle, on_config_reload, on_screenshot,
+    -- on_keyboard_layout, on_touchpad_toggle.
+    -- hooks = {
+    --     on_window_open = function(win)
+    --         idwt.log("Opened: " .. (win.app_id or "unknown"))
+    --     end,
+    --     on_workspace_switch = function(ws)
+    --         idwt.log("Switched to workspace #" .. tostring(ws.idx))
+    --     end,
+    -- },
+
     binds = binds,
 }
